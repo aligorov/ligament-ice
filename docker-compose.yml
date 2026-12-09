@@ -1,99 +1,37 @@
 services:
-  # 1. Автоматический ACME Let's Encrypt клиент (выпуск и продление)
   certbot:
-    image: certbot/certbot:latest
+    image: certbot/certbot:v3.0.1
     container_name: ligament-ice-certbot
     restart: unless-stopped
     volumes:
       - certs:/etc/letsencrypt
+      - ./state:/var/lib/ligament-ice:ro
+      - ./ice_db.py:/opt/ligament-ice/ice_db.py:ro
+      - ./start_certbot.sh:/opt/ligament-ice/start_certbot.sh:ro
+      - ./cert_permissions.sh:/opt/ligament-ice/cert_permissions.sh:ro
     ports:
       - "80:80/tcp"
-    environment:
-      - REALM=${REALM:-turn.example.com}
-      - ACME_EMAIL=${ACME_EMAIL:-admin@example.com}
-    entrypoint:
-      - /bin/sh
-      - -c
-      - |
-        DOMAIN="${REALM:-turn.example.com}"
-        EMAIL="${ACME_EMAIL:-admin@example.com}"
-        echo "[Certbot] Проверка сертификатов для $$DOMAIN..."
-        if [ ! -f "/etc/letsencrypt/live/$$DOMAIN/fullchain.pem" ]; then
-          echo "[Certbot] Сертификат не найден. Запуск первичного выпуска..."
-          certbot certonly --standalone --agree-tos --non-interactive --no-eff-email -m "$$EMAIL" -d "$$DOMAIN" --preferred-challenges http
-          if [ -f "/etc/letsencrypt/live/$$DOMAIN/fullchain.pem" ]; then
-            chmod -R 755 /etc/letsencrypt/live /etc/letsencrypt/archive
-            chmod 644 "/etc/letsencrypt/live/$$DOMAIN/privkey.pem"
-            echo "[Certbot] Сертификат успешно получен!"
-          else
-            echo "[Certbot] Ошибка: сертификат не был создан. Проверьте DNS и порт 80."
-          fi
-        else
-          echo "[Certbot] Сертификат уже присутствует."
-        fi
-        echo "[Certbot] Запуск фонового демона авто-продления (каждые 12 часов)..."
-        trap exit TERM
-        while :; do
-          certbot renew --quiet --deploy-hook "chmod -R 755 /etc/letsencrypt/live /etc/letsencrypt/archive && chmod 644 /etc/letsencrypt/live/$$DOMAIN/privkey.pem"
-          sleep 12h & wait $${!}
-        done
+    entrypoint: ["/bin/sh", "/opt/ligament-ice/start_certbot.sh"]
 
-  # 2. WebRTC STUN/TURN сервер с TURNS (TLS) на порту 443
   ice:
-    image: coturn/coturn:4.6.2-alpine
+    image: aligorov/ligament_ice:latest
     container_name: ligament-ice
     restart: unless-stopped
+    # Релейные UDP-порты 49152–55000 открываются в сетевом экране хоста.
+    network_mode: host
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
     depends_on:
       - certbot
-    environment:
-      - REALM=${REALM:-turn.example.com}
-      - EXTERNAL_IP=${EXTERNAL_IP}
-      - TURN_USER=${TURN_USER:-ligament}
-      - TURN_PASSWORD=${TURN_PASSWORD}
     volumes:
-      - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
+      - ./state:/var/lib/ligament-ice:ro
       - certs:/etc/coturn/certs:ro
-    ports:
-      - "443:443/tcp"
-      - "443:443/udp"
-      - "3478:3478/tcp"
-      - "3478:3478/udp"
-      - "5349:5349/tcp"
-      - "5349:5349/udp"
-      - "49152-49250:49152-49250/udp"
-    entrypoint:
-      - /bin/sh
-      - -c
-      - |
-        DOMAIN="${REALM:-turn.example.com}"
-        CERT_FILE="/etc/coturn/certs/live/$$DOMAIN/fullchain.pem"
-        KEY_FILE="/etc/coturn/certs/live/$$DOMAIN/privkey.pem"
-
-        if [ -f "$$CERT_FILE" ] && [ -f "$$KEY_FILE" ]; then
-          echo "[Coturn] TLS сертификаты найдены. Запуск с TURNS TLS (порт 443) и STUN/TURN (порт 3478)..."
-          exec turnserver -c /etc/coturn/turnserver.conf \
-            --tls-listening-port=443 \
-            --listening-port=3478 \
-            --realm="$$DOMAIN" \
-            $${EXTERNAL_IP:+--external-ip="$$EXTERNAL_IP"} \
-            --user="$${TURN_USER:-ligament}:$${TURN_PASSWORD}" \
-            --cert="$$CERT_FILE" \
-            --pkey="$$KEY_FILE"
-        else
-          echo "[Coturn] ВНИМАНИЕ: TLS сертификаты не найдены. Запуск в режиме plain STUN/TURN (порт 443 + 3478)..."
-          exec turnserver -c /etc/coturn/turnserver.conf \
-            --listening-port=443 \
-            --alt-listening-port=3478 \
-            --realm="$$DOMAIN" \
-            $${EXTERNAL_IP:+--external-ip="$$EXTERNAL_IP"} \
-            --user="$${TURN_USER:-ligament}:$${TURN_PASSWORD}"
-        fi
-
     healthcheck:
-      test: ["CMD-SHELL", "nc -z 127.0.0.1 443 || exit 1"]
+      test: ["CMD", "python3", "/opt/ligament-ice/ice_probe.py", "--local"]
       interval: 15s
-      timeout: 5s
+      timeout: 12s
       retries: 3
+      start_period: 45s
 
 volumes:
   certs:
