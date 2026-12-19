@@ -3,7 +3,7 @@ set -eu
 
 DB=/var/lib/ligament-ice/ice.sqlite3
 settings=$(python3 /opt/ligament-ice/ice_db.py coturn "$DB")
-read -r domain external_ip <<EOF
+read -r domain external_ip auth_mode user_quota total_quota max_bps bps_capacity tls_port turn_port <<EOF
 $settings
 EOF
 
@@ -34,8 +34,16 @@ marker="$CERTS/.renewed-$domain"
 ) &
 
 set -- -c /etc/coturn/turnserver.conf --pidfile=/tmp/turnserver.pid \
-    --realm="$domain" --userdb="$DB" --cert="$chain" --pkey="$key"
-if [ -n "$external_ip" ]; then
+    --realm="$domain" --userdb="$DB" --cert="$chain" --pkey="$key" \
+    --user-quota="$user_quota" --total-quota="$total_quota" \
+    --max-bps="$max_bps" --bps-capacity="$bps_capacity" \
+    --tls-listening-port="$tls_port" --listening-port="$turn_port"
+if [ "$auth_mode" = rest ]; then
+    set -- "$@" --use-auth-secret
+else
+    set -- "$@" --lt-cred-mech
+fi
+if [ "$external_ip" != - ]; then
     set -- "$@" --external-ip="$external_ip"
 fi
 exec turnserver "$@"

@@ -1,6 +1,6 @@
 services:
   certbot:
-    image: certbot/certbot:v3.0.1
+    image: certbot/certbot:v5.12.1@sha256:413b8d8eecba42541b89c2e0fa9bcc858ac110447371a7f4fd79b789283344dc
     container_name: ligament-ice-certbot
     restart: unless-stopped
     volumes:
@@ -27,7 +27,7 @@ services:
       - ./state:/var/lib/ligament-ice:ro
       - certs:/etc/coturn/certs:ro
     healthcheck:
-      test: ["CMD", "python3", "/opt/ligament-ice/ice_probe.py", "--local"]
+      test: ["CMD", "python3", "/opt/ligament-ice/ice_probe.py", "--local", "--auth"]
       interval: 15s
       timeout: 12s
       retries: 3
