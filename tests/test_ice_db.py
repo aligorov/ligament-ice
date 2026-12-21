@@ -1,13 +1,15 @@
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 import hashlib
+from io import StringIO
 from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from ice_db import DEFAULTS, SCHEMA, configure, load, load_runtime, probe_identity
+from ice_db import DEFAULTS, SCHEMA, configure, load, load_runtime, main, probe_identity
 
 
 class IceDatabaseTest(unittest.TestCase):
@@ -84,6 +86,73 @@ class IceDatabaseTest(unittest.TestCase):
             self.assertEqual(path.read_bytes(), before)
             configure(path, "ice.example.test", "admin@example.test", "", "fixture", "rest-migration-fixture-only-123456", auth_mode="rest")
             self.assertEqual(load_runtime(path).auth_mode, "rest")
+
+    def test_core_connection_displays_rest_fields_and_hides_secret_by_default(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "fixture.sqlite3"
+            secret = "rest-fixture-only-" * 4
+            configure(path, "ice.example.test", "admin@example.test", "", "fixture", secret,
+                      auth_mode="rest", turn_port=3479, tls_port=5349)
+            before = path.read_bytes()
+            command = [sys.executable, str(Path(__file__).resolve().parents[1] / "ice_db.py"),
+                       "core", str(path)]
+            result = subprocess.run(command, capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout.splitlines(), [
+                "Адрес ICE: ice.example.test", "Режим: TURN REST", "Порт TURN: 3479",
+                "Порт TLS: 5349", "Общий секрет: скрыт (параметр --show-secret)",
+            ])
+            self.assertNotIn(secret, result.stdout + result.stderr)
+
+            result = subprocess.run(command + ["--show-secret"], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("интерактивный терминал", result.stderr)
+            self.assertNotIn(secret, result.stdout + result.stderr)
+
+            output = StringIO()
+            with patch.object(sys, "argv", command[1:] + ["--show-secret"]), \
+                    patch("sys.stdin.isatty", return_value=True), redirect_stdout(output), \
+                    patch.object(output, "isatty", return_value=True):
+                main()
+            self.assertIn(f"Общий секрет: {secret}\n", output.getvalue())
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_core_connection_static_never_exports_password_or_long_term_key(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "fixture.sqlite3"
+            domain = "ice.example.test"
+            username = "fixture"
+            password = "static-fixture-only"
+            configure(path, domain, "admin@example.test", "", username, password)
+            before = path.read_bytes()
+            output = StringIO()
+            with patch.object(sys, "argv", ["ice_db.py", "core", str(path), "--show-secret"]), \
+                    patch("sys.stdin.isatty", return_value=True), redirect_stdout(output), \
+                    patch.object(output, "isatty", return_value=True):
+                main()
+            result = output.getvalue()
+            self.assertIn("Режим: Логин и пароль\n", result)
+            self.assertIn("Логин: fixture\n", result)
+            self.assertIn("Пароль: используйте исходный пароль TURN\n", result)
+            self.assertNotIn(password, result)
+            key = hashlib.md5(f"{username}:{domain}:{password}".encode(), usedforsecurity=False).hexdigest()
+            self.assertNotIn(key, result)
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_core_connection_rejects_invalid_rest_secret(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "fixture.sqlite3"
+            configure(path, "ice.example.test", "admin@example.test", "", "fixture",
+                      "rest-fixture-only-" * 4, auth_mode="rest")
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("UPDATE turn_secret SET value='invalid-fixture-secret'")
+            before = path.read_bytes()
+            command = [sys.executable, str(Path(__file__).resolve().parents[1] / "ice_db.py"),
+                       "core", str(path)]
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            self.assertNotIn("invalid-fixture-secret", result.stderr)
+            self.assertEqual(path.read_bytes(), before)
 
     def test_invalid_runtime_update_preserves_existing_settings(self):
         with TemporaryDirectory() as directory:

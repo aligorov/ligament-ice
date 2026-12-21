@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Manage the local SQLite configuration and Coturn long-term credential key."""
 
 import argparse
@@ -158,6 +159,13 @@ def configure(path, domain, email, external_ip, username, password, **options):
             db.execute(f"UPDATE ice_config SET {name}=? WHERE id=1", (value,))
 
 
+def load_rest_secret(db, domain):
+    secrets = db.execute("SELECT value FROM turn_secret WHERE realm=?", (domain,)).fetchall()
+    if len(secrets) != 1 or not re.fullmatch(r"[!-~]{32,1024}", secrets[0][0] or ""):
+        raise ValueError("в БД отсутствует корректный общий секрет TURN REST")
+    return secrets[0][0]
+
+
 def load_runtime(path):
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
@@ -168,9 +176,7 @@ def load_runtime(path):
         validate_runtime(options)
         domain, email, external_ip, username = row["domain"], row["acme_email"], row["external_ip"], row["username"]
         if options["auth_mode"] == "rest":
-            secrets = db.execute("SELECT value FROM turn_secret WHERE realm=?", (domain,)).fetchall()
-            if len(secrets) != 1 or not re.fullmatch(r"[!-~]{32,1024}", secrets[0][0] or ""):
-                raise ValueError("в БД отсутствует корректный общий секрет TURN REST")
+            load_rest_secret(db, domain)
         else:
             key = db.execute("SELECT hmackey FROM turnusers_lt WHERE realm=? AND name=?", (domain, username)).fetchone()
             if key is None or not re.fullmatch(r"[0-9a-f]{32}", key[0] or ""):
@@ -193,11 +199,30 @@ def probe_identity(path, now=None):
             row = db.execute("SELECT hmackey FROM turnusers_lt WHERE realm=? AND name=?",
                              (settings.domain, settings.username)).fetchone()
             return ProbeIdentity(settings.username, settings.domain, bytes.fromhex(row[0]))
-        row = db.execute("SELECT value FROM turn_secret WHERE realm=?", (settings.domain,)).fetchone()
+        secret = load_rest_secret(db, settings.domain)
     username = f"{int(time.time() if now is None else now) + 60}:ice-health"
-    password = base64.b64encode(hmac.new(row[0].encode(), username.encode(), hashlib.sha1).digest()).decode()
+    password = base64.b64encode(hmac.new(secret.encode(), username.encode(), hashlib.sha1).digest()).decode()
     key = hashlib.md5(f"{username}:{settings.domain}:{password}".encode(), usedforsecurity=False).digest()
     return ProbeIdentity(username, settings.domain, key)
+
+
+def print_core_connection(path, show_secret):
+    if show_secret and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise ValueError("для показа секрета откройте интерактивный терминал")
+    settings = load_runtime(path)
+    secret = None
+    if show_secret and settings.auth_mode == "rest":
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            secret = load_rest_secret(db, settings.domain)
+    print(f"Адрес ICE: {settings.domain}")
+    print(f"Режим: {'TURN REST' if settings.auth_mode == 'rest' else 'Логин и пароль'}")
+    print(f"Порт TURN: {settings.turn_port}")
+    print(f"Порт TLS: {settings.tls_port}")
+    if settings.auth_mode == "rest":
+        print("Общий секрет:", secret or "скрыт (параметр --show-secret)")
+    else:
+        print(f"Логин: {settings.username}")
+        print("Пароль: используйте исходный пароль TURN")
 
 
 def main():
@@ -216,6 +241,9 @@ def main():
     for name in ("coturn", "certbot"):
         read = sub.add_parser(name)
         read.add_argument("database", type=Path, nargs="?", default=DB_PATH)
+    core = sub.add_parser("core", help="показать поля подключения в Ligament Core")
+    core.add_argument("database", type=Path, nargs="?", default=DB_PATH)
+    core.add_argument("--show-secret", action="store_true", help="показать общий секрет TURN REST в терминале")
     args = cli.parse_args()
 
     try:
@@ -229,6 +257,8 @@ def main():
             options = {name: getattr(args, name) for name in DEFAULTS}
             configure(args.database, args.domain, args.email, args.external_ip, args.username, password, **options)
             print("Настройки и ключ TURN сохранены в БД")
+        elif args.command == "core":
+            print_core_connection(args.database, args.show_secret)
         else:
             settings = load_runtime(args.database)
             if args.command == "certbot":
